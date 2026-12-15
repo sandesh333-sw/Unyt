@@ -1,4 +1,3 @@
-
 name: Unyt CI/CD Pipeline
 
 on:
@@ -17,7 +16,7 @@ env:
   IMAGE: pulami/unyt
 
 jobs:
-  # ─── 1. CODE VALIDATION ─────────────────────────────
+  # ─── 1. CODE VALIDATION ──────────────────────────
 
   validate:
     name: Validate Application
@@ -40,7 +39,7 @@ jobs:
         run: npm ci
 
       - name: TypeScript validation
-        run: npx --no-install tsc --noEmit
+        run: npm run typecheck --if-present
 
       - name: Lint
         run: npm run lint --if-present
@@ -50,7 +49,7 @@ jobs:
         env:
           CI: true
 
-  # ─── 2. BUILD AND PUBLISH ──────────────────────────
+  # ─── 2. BUILD AND PUBLISH ────────────────────────
 
   build:
     name: Build and Publish Docker Image
@@ -96,7 +95,7 @@ jobs:
           sbom: true
           provenance: mode=min
 
-  # ─── 3. UPDATE GITOPS ───────────────────────────────
+  # ─── 3. UPDATE GITOPS ───────────────────────────
 
   release:
     name: Publish GitOps Desired State
