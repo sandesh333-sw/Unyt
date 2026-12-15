@@ -18,6 +18,8 @@ spec:
       labels:
         app: unyt-app
     spec:
+      nodeSelector:
+       workload: applications
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001
