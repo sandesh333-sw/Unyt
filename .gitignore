@@ -42,3 +42,4 @@ next-env.d.ts
 
 #k8s secrets
 k8s/secret.yaml
+k8s/secret.yaml
