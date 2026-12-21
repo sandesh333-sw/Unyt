@@ -77,20 +77,28 @@ jobs:
 
           echo "image=$IMAGE_REF" >> "$GITHUB_OUTPUT"
 
-  # 3. DEPLOY
+   # 3. DEPLOY
   deploy:
     name: Deploy to K3s
     needs: build
     runs-on: [self-hosted]
 
     steps:
-      - name: Deploy new image
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Deploy application
         env:
           IMAGE_REF: ${{ needs.build.outputs.image }}
         run: |
-          kubectl set image deployment/$DEPLOYMENT \
+          set -euo pipefail
+
+          kubectl set image \
+            -f k8s/deployment.yaml \
             "$DEPLOYMENT=$IMAGE_REF" \
-            -n "$NAMESPACE"
+            --local -o yaml | kubectl apply -f -
 
           if kubectl rollout status deployment/$DEPLOYMENT \
             -n "$NAMESPACE" --timeout=180s; then
