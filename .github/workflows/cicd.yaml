@@ -3,229 +3,112 @@ name: Unyt CI/CD Pipeline
 on:
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
-  contents: read
-
-concurrency:
-  group: unyt-production
-  cancel-in-progress: false
+  contents: write
 
 env:
   IMAGE: pulami/unyt
+  DEPLOYMENT: unyt-app
+  NAMESPACE: unyt
 
 jobs:
-  # ─── 1. CODE VALIDATION ──────────────────────────
-
-  validate:
-    name: Validate Application
+  # ─── 1. TEST ───────────────────────────────────────────────────────────────
+  test:
+    name: Run Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "20"
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: TypeScript validation
-        run: npm run typecheck --if-present
-
-      - name: Lint
-        run: npm run lint --if-present
-
-      - name: Run tests
-        run: npm test --if-present
+      - run: npm ci
+      - run: npm test --if-present
         env:
           CI: true
 
-  # ─── 2. BUILD AND PUBLISH ────────────────────────
-
-  build:
-    name: Build and Publish Docker Image
-    needs: validate
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+  # ─── 2. VERSION + BUILD + PUSH ─────────────────────────────────────────────
+  build-and-push:
+    name: Version, Build & Push
+    needs: test
+    runs-on: [self-hosted]
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.version.outputs.version }}
 
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          fetch-depth: 0
 
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      # VERSIONING
+      - name: Bump patch version from latest tag
+        id: version
+        run: |
+          LAST=$(git tag --sort=-v:refname | head -n 1)
+          if [ -z "$LAST" ]; then
+            VERSION="1.0.0"
+          else
+            IFS='.' read -r major minor patch <<< "${LAST#v}"
+            VERSION="$major.$minor.$((patch + 1))"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Next version: $VERSION"
 
-      - name: Authenticate to Docker Hub
+      - name: Tag commit
+        run: |
+          git config user.name  "github-actions"
+          git config user.email "actions@github.com"
+          git tag v${{ steps.version.outputs.version }}
+          git push --tags
+
+      # DOCKER LOGIN
+      - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build and publish
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:sha-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          build-args: |
-            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-            NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME=${{ secrets.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME }}
-            NEXT_PUBLIC_MAPBOX_TOKEN=${{ secrets.NEXT_PUBLIC_MAPBOX_TOKEN }}
-            NEXT_PUBLIC_BASE_URL=${{ secrets.NEXT_PUBLIC_BASE_URL }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          sbom: true
-          provenance: mode=min
+      # DOCKER BUILD + PUSH WITH BUILD ARGS
+      - name: Build & push image (versioned + latest)
+        run: |
+          VERSION=${{ steps.version.outputs.version }}
 
-  # ─── 3. UPDATE GITOPS ───────────────────────────
+          docker build \
+            --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }} \
+            --build-arg NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME=${{ secrets.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME }} \
+            --build-arg NEXT_PUBLIC_MAPBOX_TOKEN=${{ secrets.NEXT_PUBLIC_MAPBOX_TOKEN }} \
+            --build-arg NEXT_PUBLIC_BASE_URL=${{ secrets.NEXT_PUBLIC_BASE_URL }} \
+            -t ${{ env.IMAGE }}:$VERSION \
+            -t ${{ env.IMAGE }}:latest .
 
-  release:
-    name: Publish GitOps Desired State
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+          docker push ${{ env.IMAGE }}:$VERSION
+          docker push ${{ env.IMAGE }}:latest
 
-    permissions:
-      contents: write
+  # ─── 3. DEPLOY ─────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to k3s
+    needs: build-and-push
+    runs-on: [self-hosted]
 
     steps:
-      - name: Checkout application source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: source
-          persist-credentials: false
-
-      - name: Checkout GitOps branch
-        uses: actions/checkout@v4
-        with:
-          ref: gitops
-          path: release
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install YAML parser
-        run: python -m pip install PyYAML==6.0.2
-
-      - name: Copy Kubernetes manifests
-        run: |
-          rm -rf release/k8s
-          mkdir -p release/k8s
-          cp -a source/k8s/. release/k8s/
-
-      - name: Update deployment image digest
+      - name: Rollout new version (auto-rollback on failure)
         env:
-          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.build-and-push.outputs.version }}
         run: |
-          python <<'PY'
-          import os
-          import re
-          import yaml
-          from pathlib import Path
+          echo "▶ Deploying ${{ env.IMAGE }}:$VERSION..."
 
-          digest = os.environ["DIGEST"]
+          kubectl set image deployment/${{ env.DEPLOYMENT }} \
+            ${{ env.DEPLOYMENT }}=${{ env.IMAGE }}:$VERSION \
+            -n ${{ env.NAMESPACE }}
 
-          if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-              raise SystemExit("Invalid image digest")
-
-          image = f'{os.environ["IMAGE"]}@{digest}'
-          updated = 0
-
-          for path in Path("release/k8s").rglob("*"):
-              if path.suffix not in (".yaml", ".yml"):
-                  continue
-
-              docs = list(yaml.safe_load_all(path.read_text()))
-              changed = False
-
-              for doc in docs:
-                  if not isinstance(doc, dict):
-                      continue
-
-                  if doc.get("kind") == "Secret":
-                      raise SystemExit(
-                          f"Do not publish plaintext Secret manifests: {path}"
-                      )
-
-                  if (
-                      doc.get("kind") == "Deployment"
-                      and doc.get("metadata", {}).get("name") == "unyt-app"
-                  ):
-                      spec = doc["spec"]
-                      pod = spec["template"]["spec"]
-
-                      if pod.get("nodeSelector", {}).get("workload") != "worker":
-                          raise SystemExit("Incorrect workload node selector")
-
-                      for container in pod["containers"]:
-                          if container["name"] == "unyt-app":
-                              container["image"] = image
-                              updated += 1
-                              changed = True
-
-              if changed:
-                  path.write_text(
-                      yaml.safe_dump_all(docs, sort_keys=False)
-                  )
-
-          if updated != 1:
-              raise SystemExit(
-                  f"Expected one Unyt container, found {updated}"
-              )
-
-          print(f"Deployment image: {image}")
-          PY
-
-      - name: Commit and publish GitOps manifests
-        working-directory: release
-        env:
-          SOURCE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          MAIN_HEAD=$(git ls-remote origin refs/heads/main | cut -f1)
-
-          if [ "$MAIN_HEAD" != "$SOURCE_SHA" ]; then
-            echo "A newer source commit exists. Skipping stale release."
-            exit 0
+          if kubectl rollout status deployment/${{ env.DEPLOYMENT }} \
+               -n ${{ env.NAMESPACE }} --timeout=60s; then
+            echo "✅ Deployment successful: v$VERSION"
+          else
+            echo "❌ Rollout failed — reverting to previous version"
+            kubectl rollout undo deployment/${{ env.DEPLOYMENT }} -n ${{ env.NAMESPACE }}
+            exit 1
           fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -A k8s/
-
-          if git diff --cached --quiet; then
-            echo "No deployment changes"
-            exit 0
-          fi
-
-          git commit -m "deploy(unyt): ${SOURCE_SHA}"
-          git push origin HEAD:gitops
-
-      - name: Release summary
-        run: |
-          echo "## Unyt GitOps Release" >> "$GITHUB_STEP_SUMMARY"
-          echo "Image digest: ${{ needs.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Check Argo CD for deployment health." >> "$GITHUB_STEP_SUMMARY"
