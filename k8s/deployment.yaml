@@ -3,34 +3,44 @@ kind: Deployment
 metadata:
   name: unyt-app
   namespace: unyt
+
 spec:
-  replicas: 1
   selector:
     matchLabels:
       app: unyt-app
+
   strategy:
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+
   template:
     metadata:
       labels:
         app: unyt-app
+
     spec:
+      nodeSelector:
+        workload: worker
+
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+
       containers:
         - name: unyt-app
           image: pulami/unyt:1.0.0
           imagePullPolicy: IfNotPresent
+
           ports:
             - containerPort: 3000
+
           envFrom:
             - secretRef:
-               name: unyt-secrets
+                name: unyt-secrets
+
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: false
@@ -38,7 +48,8 @@ spec:
             runAsUser: 1001
             capabilities:
               drop:
-                - ALL 
+                - ALL
+
           resources:
             requests:
               memory: "256Mi"
@@ -46,12 +57,14 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+
           readinessProbe:
             httpGet:
               path: /
               port: 3000
             initialDelaySeconds: 10
             periodSeconds: 10
+
           livenessProbe:
             httpGet:
               path: /
