@@ -13,216 +13,83 @@ concurrency:
 
 env:
   IMAGE: pulami/unyt
-  DEPLOYMENT: unyt-app
-  NAMESPACE: unyt
 
 jobs:
-  test:
-    name: Run tests
+  publish:
+    name: Test and publish
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: '26'
           cache: npm
       - run: npm ci
-      - run: npm test --if-present
-        env:
-          CI: "true"
+      - name: Run tests if configured
+        run: npm test --if-present
 
-  build-and-push:
-    name: Version, build and publish
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Select the next release version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          last=$(git tag --list 'v*' --sort=-v:refname |
-            awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found {print; found=1}')
-          version=1.0.0
-          if [[ -n "$last" ]]; then
-            IFS=. read -r major minor patch <<<"${last#v}"
-            version="$major.$minor.$((patch + 1))"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Release v$version"
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Publish the versioned image and latest
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-          NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME: ${{ secrets.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME }}
-          NEXT_PUBLIC_MAPBOX_TOKEN: ${{ secrets.NEXT_PUBLIC_MAPBOX_TOKEN }}
-          NEXT_PUBLIC_BASE_URL: ${{ secrets.NEXT_PUBLIC_BASE_URL }}
-        run: |
-          set -euo pipefail
-          docker build \
-            --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY \
-            --build-arg NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME \
-            --build-arg NEXT_PUBLIC_MAPBOX_TOKEN \
-            --build-arg NEXT_PUBLIC_BASE_URL \
-            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
-          docker push "$IMAGE:$VERSION"
-          docker push "$IMAGE:latest"
-      - name: Tag only this release after the pushes succeed
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          git tag "v$VERSION" "$GITHUB_SHA"
-          git push origin "refs/tags/v$VERSION"
+      - name: Push the image to Docker Hub
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          pull: true
+          push: true
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}-${{ github.run_attempt }}
+          build-args: |
+            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+            NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME=${{ secrets.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME }}
+            NEXT_PUBLIC_MAPBOX_TOKEN=${{ secrets.NEXT_PUBLIC_MAPBOX_TOKEN }}
+            NEXT_PUBLIC_BASE_URL=${{ secrets.NEXT_PUBLIC_BASE_URL }}
 
   deploy:
     name: Deploy to K3s
-    needs: build-and-push
-    # A dedicated runner registered with --no-default-labels --labels unyt-deploy.
+    needs: publish
     runs-on: unyt-deploy
-    timeout-minutes: 20
+    timeout-minutes: 10
     permissions: {}
     env:
       KUBECONFIG: /run/unyt-deploy/kubeconfig
-      VERSION: ${{ needs.build-and-push.outputs.version }}
-      # Optional repository variable if there isn't exactly one pulami/unyt container.
-      UNYT_CONTAINER: ${{ vars.UNYT_CONTAINER }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
     steps:
-      - name: Verify Linux and Kubernetes identities
+      - name: Update Unyt and verify the rollout
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$(id -un)" == unyt-runner && "$(id -Gn)" == unyt-runner ]] || {
-            echo "Expected the dedicated unyt-runner Linux account and private group"; exit 1;
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Invalid image digest"
+          [[ $(id -un) == unyt-runner && $(id -Gn) == unyt-runner ]] || fail "Unexpected runner account"
+          [[ -r "$KUBECONFIG" ]] || fail "Check unyt-issue-kubeconfig.timer"
+          export PATH="/opt/unyt/bin:$PATH"  # Optional standalone kubectl, installed by the admin.
+          identity=$(kubectl auth whoami -o jsonpath='{.status.userInfo.username}')
+          [[ "$identity" == system:serviceaccount:unyt:unyt-actions-deploy ]] || fail "Unexpected Kubernetes account"
+
+          app=deployment/unyt-app
+          target="$IMAGE@$DIGEST"
+          current_image() {
+            kubectl -n unyt get "$app" -o jsonpath='{.spec.template.spec.containers[?(@.name=="unyt-app")].image}'
           }
-          [[ -r "$KUBECONFIG" ]] || { echo "Check unyt-issue-kubeconfig.timer"; exit 1; }
-          identity=$(kubectl auth whoami -o json |
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["userInfo"]["username"])')
-          echo "Using $identity"
-          [[ "$identity" == system:serviceaccount:unyt:unyt-actions-deploy ]] || exit 1
-          for verb in get list watch patch; do
-            kubectl -n "$NAMESPACE" auth can-i "$verb" "deployments.apps/$DEPLOYMENT" --quiet || {
-              echo "Missing $verb on $DEPLOYMENT"; exit 1;
-            }
-          done
-      - name: Roll out the version and restore the previous image if it fails
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, re, subprocess, sys, tempfile
 
-          image = os.environ["IMAGE"]
-          version = os.environ["VERSION"]
-          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              sys.exit("Invalid or missing version from the build job")
-          target = f"{image}:{version}"
-          deploy = "deployment/" + os.environ["DEPLOYMENT"]
-          kubectl = ["kubectl", "-n", os.environ["NAMESPACE"]]
+          echo "Checking the existing rollout"
+          paused=$(kubectl -n unyt get "$app" -o jsonpath='{.spec.paused}')
+          [[ "$paused" != true ]] || fail "Deployment is paused"
+          kubectl -n unyt rollout status "$app" --timeout=30s
+          previous=$(current_image)
+          [[ -n "$previous" ]] || fail "Container unyt-app missing"
+          printf 'Previous image: `%s`\n\nRequested image: `%s`\n' "$previous" "$target" >> "$GITHUB_STEP_SUMMARY"
 
-          def read():
-              return json.loads(subprocess.check_output(
-                  kubectl + ["get", deploy, "--request-timeout=20s", "-o", "json"]))
-
-          def template(obj):
-              return obj["spec"]["template"]
-
-          def same_template(left, right):
-              return (left["metadata"]["uid"] == right["metadata"]["uid"]
-                      and template(left) == template(right))
-
-          def set_image(obj, index, value):
-              # Atomic tests protect a concurrent change from being overwritten.
-              ops = [{"op":"test", "path":"/metadata/uid", "value":obj["metadata"]["uid"]},
-                     {"op":"test", "path":"/spec/template", "value":template(obj)},
-                     {"op":"replace", "path":f"/spec/template/spec/containers/{index}/image",
-                      "value":value}]
-              # Keep the pod template out of process arguments. The runner owns the
-              # private patch file and removes it on both success and failure.
-              with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as patch:
-                  json.dump(ops, patch)
-                  patch.flush()
-                  result = subprocess.run(
-                      kubectl + ["patch", deploy, "--type=json", "--patch-file", patch.name,
-                                 "--request-timeout=30s", "-o", "json"],
-                      stdin=subprocess.DEVNULL, text=True, capture_output=True)
-              if result.returncode:
-                  sys.exit("Image patch failed. Check the live Deployment and RBAC before retrying.")
-              return json.loads(result.stdout)
-
-          def rollout(seconds):
-              result = subprocess.run(kubectl + ["rollout", "status", deploy, f"--timeout={seconds}s"],
-                                      text=True, capture_output=True)
-              print(result.stdout, end="", flush=True)
-              if result.stderr:
-                  print(result.stderr, file=sys.stderr, end="")
-              return result
-
-          previous = read()
-          containers = template(previous)["spec"]["containers"]
-          name = os.environ.get("UNYT_CONTAINER", "").strip()
-          def matches(c):
-              if name:
-                  return c["name"] == name
-              repo = c["image"].split("@")[0].split(":")[0]
-              return repo in (image, "docker.io/" + image)
-          candidates = [i for i, c in enumerate(containers) if matches(c)]
-          if len(candidates) != 1:
-              sys.exit("Set the GitHub variable UNYT_CONTAINER to the app container name. Found: "
-                       + ", ".join(c["name"] for c in containers))
-          idx = candidates[0]
-          old = containers[idx]["image"]
-          print(f'{deploy} / {containers[idx]["name"]} -> {target}', flush=True)
-          if previous["spec"].get("paused"):
-              sys.exit("Deployment is paused. No changes made.")
-          if old == target:
-              sys.exit(rollout(420).returncode)
-          if rollout(30).returncode:
-              sys.exit("Existing rollout is unhealthy or still running. No changes made.")
-
-          updated = set_image(previous, idx, target)
-          if template(updated)["spec"]["containers"][idx]["image"] != target:
-              sys.exit("The server changed the requested image. Check admission policies.")
-          status = rollout(420)
-          current = read()
-          if not same_template(updated, current):
-              sys.exit("Another rollout changed the template. Leaving it untouched.")
-          if status.returncode == 0:
-              print("Deployment succeeded")
-              sys.exit(0)
-
-          # Leave the deployment alone on API, watch or authentication errors.
-          state = current.get("status", {})
-          observed = state.get("observedGeneration", 0) >= current["metadata"]["generation"]
-          failed = any(c.get("type") == "Progressing" and c.get("status") == "False"
-                       and c.get("reason") == "ProgressDeadlineExceeded"
-                       for c in state.get("conditions", []))
-          timed_out = "timed out waiting for the condition" in status.stderr.lower()
-          desired = current["spec"].get("replicas", 1)
-          incomplete = (state.get("updatedReplicas", 0) < desired or
-                        state.get("availableReplicas", 0) < desired or
-                        state.get("replicas", 0) > state.get("updatedReplicas", 0))
-          if not observed or not (failed or (timed_out and incomplete)):
-              sys.exit("Could not confirm a failed rollout. Inspect it before taking action.")
-          print("Rollout failed. Restoring the previous image.", flush=True)
-          restored = set_image(current, idx, old)
-          if rollout(420).returncode or not same_template(restored, read()):
-              sys.exit("Could not verify recovery. Inspect unyt-app immediately.")
-          sys.exit("Previous image restored. The release failed.")
-          PY
+          echo "Deploying $target"
+          kubectl -n unyt set image "$app" "unyt-app=$target"
+          kubectl -n unyt rollout status "$app" --timeout=7m || fail "Rollout unconfirmed. Inspect pods before restoring the previous image from the summary."
+          live=$(current_image)
+          [[ "$live" == "$target" ]] || fail "Live image changed. Inspect before retrying."
+          echo "Verified $live"
